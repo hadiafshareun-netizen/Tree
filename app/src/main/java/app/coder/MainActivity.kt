@@ -86,6 +86,7 @@ class MainActivity : Activity() {
     private var realText = ""
     private lateinit var mdlT: TextView
     private lateinit var dlBtn: Button
+    private lateinit var keyEt: EditText
     @Volatile private var dl = false
     private val modelUrl = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm"
 
@@ -173,7 +174,7 @@ class MainActivity : Activity() {
         mode = m
         paint(mOff, m == 0); paint(mOn, m == 1)
         mTxt.text = if (m == 0) "مدل محلی روی گوشی کار می‌کند؛ بدون محدودیت مصرف."
-        else "مدل آنلاین کار می‌کند؛ سریع‌تر و دقیق‌تر، به اینترنت نیاز دارد."
+        else "کلاد از طریق اینترنت کار می‌کند؛ دقیق‌تر ولی نیاز به کلید API دارد (هزینه‌ی مصرفی)."
         render()
     }
 
@@ -250,6 +251,8 @@ class MainActivity : Activity() {
 
     private fun startAgents(topic: String) {
         val id = ++runId
+        val key = apiKey()
+        val online = mode == 1 && key.isNotBlank()
         Thread {
             try {
                 var plan = ""; var codeOut = ""; var test = ""
@@ -263,7 +266,7 @@ class MainActivity : Activity() {
                         2 -> "You are a tester. Reply in Persian. List up to 3 test cases and any bug you see." to "Idea: $topic\nCode:\n$codeOut"
                         else -> "You are a code reviewer. Reply in Persian. Report bugs and security issues briefly." to "Idea: $topic\nCode:\n$codeOut\nTests:\n$test"
                     }
-                    val out = llm.ask(sys, prompt)
+                    val out = if (online) CloudLlm.ask(key, sys, prompt) else llm.ask(sys, prompt)
                     when (k) { 0 -> plan = out; 1 -> codeOut = out; 2 -> test = out }
                     if (id != runId) return@Thread
                     runOnUiThread { realText += "// " + roles[k] + "\n" + out + "\n\n"; render() }
@@ -274,6 +277,8 @@ class MainActivity : Activity() {
             }
         }.start()
     }
+
+    private fun apiKey(): String = getSharedPreferences("cfg", MODE_PRIVATE).getString("key", "") ?: ""
 
     private fun toggleDownload() {
         if (dl) { dl = false; return }
@@ -449,6 +454,18 @@ class MainActivity : Activity() {
         c2.addView(row(mOff, mOn))
         mTxt = label("", 12f, MUT)
         c2.addView(mTxt)
+        keyEt = EditText(this).apply {
+            hint = "کلید API کلاد (اختیاری)"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setText(this@MainActivity.getSharedPreferences("cfg", MODE_PRIVATE).getString("key", ""))
+        }
+        c2.addView(keyEt)
+        val saveKey = btn("ذخیره کلید")
+        c2.addView(row(saveKey))
+        saveKey.setOnClickListener {
+            getSharedPreferences("cfg", MODE_PRIVATE).edit().putString("key", keyEt.text.toString().trim()).apply()
+            toast("کلید ذخیره شد")
+        }
         root.addView(c2)
 
         val cm = card()
@@ -542,8 +559,9 @@ class MainActivity : Activity() {
             if (!resume) {
                 reset()
                 val t = idea.text.toString().ifBlank { "بدون عنوان" }
-                if (mode == 1) toast("حالت آنلاین هنوز فعال نیست؛ با مدل محلی کار می‌کنم.")
-                if (modelReady) { real = true; startAgents(t) }
+                val key = apiKey()
+                if (mode == 1 && key.isBlank()) toast("کلید API نداری؛ از مدل محلی استفاده می‌شود.")
+                if (modelReady || (mode == 1 && key.isNotBlank())) { real = true; startAgents(t) }
                 else lines = demo(t, proj.selectedItem.toString())
             }
             started = true; running = true
