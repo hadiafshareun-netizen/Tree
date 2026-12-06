@@ -20,7 +20,8 @@ jobs:
       - name: Show errors
         if: failure()
         shell: bash
-        run: grep -nE "AGPBI|ERROR:|e: |Caused by|What went wrong|Unsupported|not supported" -A2 build.log | head -60
+        run: |
+          grep -nE "AGPBI|ERROR:|e: |Caused by|What went wrong|Unsupported|not supported" -A2 build.log | head -60
       - uses: actions/upload-artifact@v4
         with:
           name: app-debug
