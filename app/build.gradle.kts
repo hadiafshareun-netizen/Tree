@@ -4,13 +4,13 @@ plugins {
 }
 android {
     namespace = "app.coder"
-    compileSdk = 34
+    compileSdk = 35
     defaultConfig {
         applicationId = "app.coder"
-        minSdk = 26
+        minSdk = 31
         targetSdk = 34
-        versionCode = 3
-        versionName = "0.3"
+        versionCode = 4
+        versionName = "0.4"
     }
     signingConfigs {
         create("fixed") {
@@ -27,5 +27,12 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions { jvmTarget = "17" }
+    kotlinOptions {
+        jvmTarget = "17"
+        freeCompilerArgs += "-Xskip-metadata-version-check"
+    }
+}
+
+dependencies {
+    implementation("com.google.ai.edge.litertlm:litertlm-android:latest.release")
 }

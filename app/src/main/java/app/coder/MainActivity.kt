@@ -46,7 +46,7 @@ class MainActivity : Activity() {
     )
     private var lines = listOf<String>()
     private var i = 0
-    private var running = false
+    @Volatile private var running = false
     private var started = false
     private var mode = 0
     private var lastStage = -1
@@ -74,6 +74,13 @@ class MainActivity : Activity() {
     private var lim = 70
     private var lastCpu = 0L
     private var lastWall = 0L
+    private val llm by lazy { LocalLlm(this) }
+    @Volatile private var modelReady = false
+    @Volatile private var runId = 0
+    private var real = false
+    private var realStage = 0
+    private var realText = ""
+    private lateinit var mdlT: TextView
 
     private val hw = object : Runnable {
         override fun run() {
@@ -164,10 +171,17 @@ class MainActivity : Activity() {
     }
 
     private fun render() {
-        val total = lines.size
-        val p = if (total == 0) 0 else i * 100 / total
-        val done = total > 0 && i >= total && !running
-        val stage = if (done) 4 else when { p < 20 -> 0; p < 65 -> 1; p < 88 -> 2; else -> 3 }
+        val p: Int
+        val done: Boolean
+        if (real) {
+            done = realStage >= 4 && !running
+            p = minOf(100, realStage * 25)
+        } else {
+            val total = lines.size
+            p = if (total == 0) 0 else i * 100 / total
+            done = total > 0 && i >= total && !running
+        }
+        val stage = if (done) 4 else if (real) minOf(3, realStage) else when { p < 20 -> 0; p < 65 -> 1; p < 88 -> 2; else -> 3 }
         bar.progress = p
         pct.text = "${p}٪"
         val base = if (mode == 0) 45 else 18
@@ -188,12 +202,13 @@ class MainActivity : Activity() {
             logs.add(msgs[stage])
             alog.text = logs.joinToString("\n")
         }
-        code.text = if (i == 0) "// کدها اینجا نوشته می‌شوند" else lines.take(i).joinToString("\n")
+        code.text = codeText().ifBlank { "// کدها اینجا نوشته می‌شوند" }
         doneCard.visibility = if (done) View.VISIBLE else View.GONE
     }
 
     private fun reset() {
         h.removeCallbacks(tick)
+        runId++; real = false; realStage = 0; realText = ""
         running = false; started = false; i = 0; lines = listOf(); lastStage = -1
         logs.clear(); alog.text = "هنوز کاری شروع نشده."
         pz.text = "مکث"
@@ -201,11 +216,11 @@ class MainActivity : Activity() {
     }
 
     private fun saveZip() {
-        if (i == 0) { toast("هنوز کدی نوشته نشده"); return }
+        if (codeText().isBlank()) { toast("هنوز کدی نوشته نشده"); return }
         val f = File(getExternalFilesDir(null), "project.zip")
         ZipOutputStream(f.outputStream()).use { z ->
             z.putNextEntry(ZipEntry("Main.kt"))
-            z.write(lines.take(i).joinToString("\n").toByteArray())
+            z.write(codeText().toByteArray())
             z.closeEntry()
         }
         toast("ZIP ذخیره شد: " + f.absolutePath)
@@ -216,12 +231,95 @@ class MainActivity : Activity() {
             "پروژه: ${proj.selectedItem}\n" +
             "ایده‌ی اصلی: ${idea.text.toString().ifBlank { "(نوشته نشده)" }}\n" +
             "حالت کار: ${if (mode == 0) "آفلاین" else "آنلاین"}\n\n" +
-            "کد نوشته‌شده:\n" + lines.take(i).joinToString("\n") + "\n\n" +
+            "کد نوشته‌شده:\n" + codeText() + "\n\n" +
             "لطفاً بررسی کن:\n۱. آیا همه‌ی خواسته‌ها پوشش داده شده؟\n۲. خطا یا بخش ناقص کجاست؟\n" +
             "۳. مشکل امنیتی هست؟\n۴. برای اصلاح، یک دستور آماده بده که به اپ بدهم."
         startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"; putExtra(Intent.EXTRA_TEXT, t)
         }, "ارسال برای کلاد"))
+    }
+
+    private fun codeText() = if (real) realText else lines.take(i).joinToString("\n")
+
+    private fun startAgents(topic: String) {
+        val id = ++runId
+        Thread {
+            try {
+                var plan = ""; var codeOut = ""; var test = ""
+                for (k in 0..3) {
+                    while (!running && id == runId) Thread.sleep(300)
+                    if (id != runId) return@Thread
+                    runOnUiThread { realStage = k; render() }
+                    val (sys, prompt) = when (k) {
+                        0 -> "You are a software planner. Reply in Persian. Split the idea into at most 3 short tasks." to "Idea: $topic"
+                        1 -> "You are an expert Kotlin Android developer. Output only code." to "Idea: $topic\nPlan:\n$plan\nWrite the code."
+                        2 -> "You are a tester. Reply in Persian. List up to 3 test cases and any bug you see." to "Idea: $topic\nCode:\n$codeOut"
+                        else -> "You are a code reviewer. Reply in Persian. Report bugs and security issues briefly." to "Idea: $topic\nCode:\n$codeOut\nTests:\n$test"
+                    }
+                    val out = llm.ask(sys, prompt)
+                    when (k) { 0 -> plan = out; 1 -> codeOut = out; 2 -> test = out }
+                    if (id != runId) return@Thread
+                    runOnUiThread { realText += "// " + roles[k] + "\n" + out + "\n\n"; render() }
+                }
+                runOnUiThread { realStage = 4; running = false; pz.text = "مکث"; render() }
+            } catch (t: Throwable) {
+                runOnUiThread { running = false; toast("خطا در مدل: " + t.message); render() }
+            }
+        }.start()
+    }
+
+    private fun pickModel() {
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"
+        }, 77)
+    }
+
+    override fun onActivityResult(r: Int, c: Int, d: Intent?) {
+        super.onActivityResult(r, c, d)
+        val u = d?.data ?: return
+        if (r != 77 || c != RESULT_OK) return
+        mdlT.text = "در حال کپی مدل..."
+        Thread {
+            try {
+                modelReady = false
+                llm.close()
+                contentResolver.openInputStream(u)!!.use { inp ->
+                    llm.modelFile.outputStream().use { out ->
+                        val buf = ByteArray(1 shl 20)
+                        var n = 0
+                        var tot = 0L
+                        var shown = 0L
+                        while (inp.read(buf).also { n = it } > 0) {
+                            out.write(buf, 0, n)
+                            tot += n
+                            if (tot - shown > (100L shl 20)) {
+                                shown = tot
+                                val m = tot shr 20
+                                runOnUiThread { mdlT.text = "کپی مدل: " + m + " مگابایت" }
+                            }
+                        }
+                    }
+                }
+                loadModel()
+            } catch (t: Throwable) {
+                llm.modelFile.delete()
+                runOnUiThread { mdlT.text = "خطا در کپی مدل: " + t.message }
+            }
+        }.start()
+    }
+
+    private fun loadModel() {
+        runOnUiThread { mdlT.text = "در حال بارگذاری مدل..." }
+        Thread {
+            try {
+                llm.load()
+                modelReady = true
+                runOnUiThread { mdlT.text = "مدل آماده است (آفلاین)." }
+            } catch (t: Throwable) {
+                modelReady = false
+                runOnUiThread { mdlT.text = "خطا در بارگذاری مدل: " + t.message }
+            }
+        }.start()
     }
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
@@ -275,6 +373,15 @@ class MainActivity : Activity() {
         mTxt = label("", 12f, MUT)
         c2.addView(mTxt)
         root.addView(c2)
+
+        val cm = card()
+        cm.addView(label("مدل هوش مصنوعی محلی", 14f, TX, true))
+        mdlT = label("مدلی انتخاب نشده؛ حالت نمایشی فعال است.", 12f, MUT)
+        cm.addView(mdlT)
+        val pick = btn("انتخاب فایل مدل (.litertlm)")
+        cm.addView(row(pick))
+        root.addView(cm)
+        pick.setOnClickListener { pickModel() }
 
         val c5 = card()
         c5.addView(label("پردازنده‌ی گوشی", 14f, TX, true))
@@ -351,19 +458,24 @@ class MainActivity : Activity() {
 
         go.setOnClickListener {
             if (running) return@setOnClickListener
-            if (lines.isEmpty() || i >= lines.size) {
+            val resume = started && (if (real) realStage < 4 else i < lines.size)
+            if (!resume) {
                 reset()
-                lines = demo(idea.text.toString().ifBlank { "بدون عنوان" }, proj.selectedItem.toString())
+                val t = idea.text.toString().ifBlank { "بدون عنوان" }
+                if (mode == 1) toast("حالت آنلاین هنوز فعال نیست؛ با مدل محلی کار می‌کنم.")
+                if (modelReady) { real = true; startAgents(t) }
+                else lines = demo(t, proj.selectedItem.toString())
             }
             started = true; running = true
             pz.text = "مکث"
-            h.removeCallbacks(tick); h.post(tick)
+            if (!real) { h.removeCallbacks(tick); h.post(tick) }
+            render()
         }
         pz.setOnClickListener {
-            if (!started || i >= lines.size) return@setOnClickListener
+            if (!started || (!real && i >= lines.size) || (real && realStage >= 4)) return@setOnClickListener
             running = !running
             pz.text = if (running) "مکث" else "ادامه"
-            if (running) h.post(tick)
+            if (running && !real) h.post(tick)
             render()
         }
         rs.setOnClickListener { reset() }
@@ -390,5 +502,6 @@ class MainActivity : Activity() {
 
         setMode(0)
         h.post(hw)
+        if (llm.hasModel()) loadModel()
     }
 }
