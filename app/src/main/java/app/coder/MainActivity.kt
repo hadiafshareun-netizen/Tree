@@ -21,6 +21,9 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.*
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -97,6 +100,8 @@ class MainActivity : Activity() {
     private lateinit var mdlT: TextView
     private lateinit var dlBtn: Button
     private lateinit var keyEt: EditText
+    private lateinit var ghEt: EditText
+    @Volatile private var building = false
     @Volatile private var dl = false
     private val modelUrl = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm"
 
@@ -314,11 +319,11 @@ class MainActivity : Activity() {
         fun c(s: String) = s.take(cap)
         return when (k) {
             0 -> Pair("You are a senior requirements analyst. Reply in Persian. List the key requirements and edge cases as short bullet points (max 6).", "Idea: $topic")
-            1 -> Pair("You are an Android software architect (Kotlin). Reply in Persian, briefly. List the files to create and the job of each file.", "Idea: $topic\nRequirements:\n${c(r[0])}")
-            2 -> Pair("You are an expert Kotlin Android developer. Output only code, no explanations. Start every file with a line exactly like: //// FILE: path/to/File.kt", "Idea: $topic\nRequirements:\n${c(r[0])}\nArchitecture:\n${c(r[1])}\nWrite all the files completely.")
+            1 -> Pair(androidRules + "You are an Android software architect (Kotlin). Reply in Persian, briefly. List the files to create and the job of each file.", "Idea: $topic\nRequirements:\n${c(r[0])}")
+            2 -> Pair(androidRules + "You are an expert Kotlin Android developer. Output only code, no explanations. Start every file with a line exactly like: //// FILE: path/to/File.kt", "Idea: $topic\nRequirements:\n${c(r[0])}\nArchitecture:\n${c(r[1])}\nWrite all the files completely.")
             3 -> Pair("You are a strict QA engineer. Reply in Persian. Read the code, list concrete bugs and up to 5 test cases.", "Idea: $topic\nCode:\n${c(r[2])}")
             4 -> Pair("You are a security reviewer. Reply in Persian. List security or privacy problems in the code, briefly.", "Code:\n${c(r[2])}")
-            5 -> Pair("You are an expert Kotlin Android developer. Fix every problem listed. Output only the complete corrected files, each starting with a line exactly like: //// FILE: path/to/File.kt", "Code:\n${c(r[2])}\nBugs and tests:\n${c(r[3])}\nSecurity:\n${c(r[4])}")
+            5 -> Pair(androidRules + "You are an expert Kotlin Android developer. Fix every problem listed. Output only the complete corrected files, each starting with a line exactly like: //// FILE: path/to/File.kt", "Code:\n${c(r[2])}\nBugs and tests:\n${c(r[3])}\nSecurity:\n${c(r[4])}")
             else -> Pair("You are the final reviewer. Reply in Persian. Say whether the code is ready to use and give a short summary.", "Final code:\n${c(if (r[5].isNotBlank()) r[5] else r[2])}")
         }
     }
@@ -368,6 +373,124 @@ class MainActivity : Activity() {
                     toast("خطا در مدل: " + t.message)
                     render()
                 }
+            }
+        }.start()
+    }
+
+    private val androidRules = "The result is one single-module Android app. Package: com.example.generated. Entry activity class: MainActivity (extends android.app.Activity). Use only Android SDK APIs, no external libraries, build the UI in code (no layout XML). Put every file under app/src/main/java/com/example/generated/. "
+
+    private fun logLine(t: String) {
+        runOnUiThread { logSb.append(t).append("\n"); als.visibility = View.VISIBLE; showLog() }
+    }
+
+    private fun normalize(fs: List<Pair<String, String>>): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        for ((n0, b0) in fs) {
+            var n = n0.trim()
+            var b = b0
+            if (!n.startsWith("app/")) n = "app/src/main/java/com/example/generated/" + n.substringAfterLast('/')
+            if (n.endsWith(".kt") && !Regex("(?m)^\\s*package\\s+").containsMatchIn(b)) b = "package com.example.generated\n\n" + b
+            out[n] = b
+        }
+        return out
+    }
+
+    private fun templateFiles(): Map<String, ByteArray> {
+        val m = LinkedHashMap<String, ByteArray>()
+        val names = listOf(
+            "settings.gradle.kts" to "settings.gradle.kts",
+            "root.gradle.kts" to "build.gradle.kts",
+            "gradle.properties" to "gradle.properties",
+            "app.gradle.kts" to "app/build.gradle.kts",
+            "manifest.xml" to "app/src/main/AndroidManifest.xml",
+            "workflow.yml" to ".github/workflows/build.yml",
+            "debug.keystore" to "app/debug.keystore"
+        )
+        for ((a, p) in names) m[p] = assets.open("template/" + a).use { it.readBytes() }
+        return m
+    }
+
+    private fun askFix(files: Map<String, String>, err: String): Map<String, String>? {
+        val key = apiKey()
+        val online = mode == 1 && key.isNotBlank()
+        if (!online && !modelReady) return null
+        val cap = if (online) 12000 else 3000
+        val code = files.entries.filter { it.key.endsWith(".kt") }
+            .joinToString("\n") { "//// FILE: " + it.key + "\n" + it.value }.take(cap)
+        val sys = androidRules + "You are an expert Kotlin Android developer. The project failed to build. Fix the code. Output only the complete corrected files, each starting with a line exactly like: //// FILE: path/to/File.kt"
+        val prompt = "Code:\n" + code + "\nBuild errors:\n" + err.take(2500)
+        val onChunk: (String) -> Unit = { t -> push(t, false) }
+        val out = if (online) CloudLlm.askStream(key, sys, prompt, onChunk) else llm.askStream(sys, prompt, onChunk)
+        return normalize(splitFiles(out))
+    }
+
+    private fun installApk(f: File) {
+        try {
+            val u = androidx.core.content.FileProvider.getUriForFile(this, "app.coder.fp", f)
+            startActivity(Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(u, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            })
+        } catch (t: Throwable) {
+            toast("نصب خودکار نشد؛ فایل: " + f.absolutePath)
+        }
+    }
+
+    private fun runBuild(tok: String, start: Map<String, String>) {
+        val gb = GitHubBuilder(tok)
+        logLine("◆ اتصال به گیت‌هاب...")
+        val user = gb.login()
+        val repo = "coder-build-" + SimpleDateFormat("yyMMdd-HHmm", Locale.US).format(Date())
+        gb.createRepo(repo)
+        logLine("◆ مخزن خصوصی ساخته شد: " + repo)
+        val tpl = templateFiles()
+        var files = start
+        var up = start
+        for (attempt in 1..3) {
+            logLine("◆ ارسال فایل‌ها (تلاش " + attempt + " از ۳)")
+            if (attempt == 1) for ((p, b) in tpl) gb.putFile(user, repo, p, b)
+            for ((p, b) in up) gb.putFile(user, repo, p, b.toByteArray())
+            val before = gb.latestRunId(user, repo)
+            gb.dispatch(user, repo)
+            logLine("◆ ساخت شروع شد؛ چند دقیقه صبر کن...")
+            val (rid, concl) = gb.waitRun(user, repo, before) { logLine(it) }
+            if (concl == "success") {
+                logLine("✓ ساخت موفق بود؛ دانلود APK...")
+                val f = File(getExternalFilesDir(null), "app-debug.apk")
+                f.writeBytes(gb.apkBytes(user, repo, rid))
+                logLine("✓ APK آماده شد؛ صفحه‌ی نصب باز می‌شود.")
+                runOnUiThread { installApk(f) }
+                return
+            }
+            val err = gb.failureLog(user, repo, rid)
+            logLine("✗ ساخت ناموفق:\n" + err.take(900))
+            if (attempt == 3) { logLine("بعد از ۳ تلاش ساخت موفق نشد."); return }
+            logLine("◆ ایجنت رفع‌کننده خطا را اصلاح می‌کند...")
+            val fixed = askFix(files, err)
+            if (fixed == null) { logLine("برای اصلاح خودکار باید مدل محلی آماده یا کلید API وارد شده باشد."); return }
+            files = files + fixed
+            up = fixed
+        }
+    }
+
+    private fun buildApk() {
+        if (building) { toast("یک ساخت در حال انجام است"); return }
+        val tok = getSharedPreferences("cfg", MODE_PRIVATE).getString("gh", "") ?: ""
+        if (tok.isBlank()) { toast("اول توکن گیت‌هاب را وارد و ذخیره کن"); return }
+        val src = if (real) finalCode.ifBlank { realText } else lines.take(i).joinToString("\n")
+        val files = normalize(splitFiles(src))
+        if (files.values.none { it.contains("class MainActivity") }) {
+            toast("کد پروژه کلاس MainActivity ندارد؛ APK ساخته نمی‌شود")
+            return
+        }
+        building = true
+        Thread {
+            try {
+                runBuild(tok, files)
+            } catch (t: Throwable) {
+                logLine("خطا: " + t.message)
+            } finally {
+                building = false
             }
         }.start()
     }
@@ -564,6 +687,23 @@ class MainActivity : Activity() {
         }
         root.addView(c2)
 
+        val cg = card()
+        cg.addView(label("ساخت APK (از طریق گیت‌هاب)", 14f, TX, true))
+        cg.addView(label("توکن گیت‌هاب با دسترسی repo و workflow لازم است. برای هر ساخت یک مخزن خصوصی جدید ساخته می‌شود.", 12f, MUT))
+        ghEt = EditText(this).apply {
+            hint = "توکن گیت‌هاب"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setText(this@MainActivity.getSharedPreferences("cfg", MODE_PRIVATE).getString("gh", ""))
+        }
+        cg.addView(ghEt)
+        val saveGh = btn("ذخیره توکن")
+        cg.addView(row(saveGh))
+        saveGh.setOnClickListener {
+            getSharedPreferences("cfg", MODE_PRIVATE).edit().putString("gh", ghEt.text.toString().trim()).apply()
+            toast("توکن ذخیره شد")
+        }
+        root.addView(cg)
+
         val cm = card()
         cm.addView(label("مدل هوش مصنوعی محلی", 14f, TX, true))
         mdlT = label("مدلی انتخاب نشده؛ حالت نمایشی فعال است.", 12f, MUT)
@@ -655,7 +795,10 @@ class MainActivity : Activity() {
         doneCard.addView(label("پروژه آماده است", 14f, TX, true))
         val zip = btn("ذخیره ZIP", true)
         val rv = btn("بازبینی با کلاد")
+        val apkB = btn("ساخت APK", true)
         doneCard.addView(row(zip, rv))
+        doneCard.addView(row(apkB))
+        apkB.setOnClickListener { buildApk() }
         root.addView(doneCard)
 
         setContentView(ScrollView(this).apply { setBackgroundColor(BG); addView(root) })

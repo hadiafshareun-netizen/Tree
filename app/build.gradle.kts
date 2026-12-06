@@ -11,8 +11,8 @@ android {
         applicationId = "app.coder"
         minSdk = 34
         targetSdk = 34
-        versionCode = 9
-        versionName = "0.6.0"
+        versionCode = 10
+        versionName = "0.7.0"
     }
     signingConfigs {
         create("fixed") {
@@ -40,4 +40,5 @@ kotlin {
 
 dependencies {
     implementation("com.google.ai.edge.litertlm:litertlm-android:latest.release")
+    implementation("androidx.core:core:1.13.1")
 }
