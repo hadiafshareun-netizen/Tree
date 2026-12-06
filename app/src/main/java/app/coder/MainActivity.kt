@@ -18,8 +18,12 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
 import android.view.View
+import android.view.WindowManager
 import android.widget.*
 import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -81,6 +85,9 @@ class MainActivity : Activity() {
     private var realStage = 0
     private var realText = ""
     private lateinit var mdlT: TextView
+    private lateinit var dlBtn: Button
+    @Volatile private var dl = false
+    private val modelUrl = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm"
 
     private val hw = object : Runnable {
         override fun run() {
@@ -268,6 +275,76 @@ class MainActivity : Activity() {
         }.start()
     }
 
+    private fun toggleDownload() {
+        if (dl) { dl = false; return }
+        if (modelReady) { toast("مدل از قبل آماده است"); return }
+        val part = File(filesDir, "model.litertlm.part")
+        val need = 2_800_000_000L - (if (part.exists()) part.length() else 0L)
+        if (filesDir.usableSpace < need) { toast("فضای خالی کافی نیست؛ حدود ۳ گیگ لازم است"); return }
+        dl = true
+        dlBtn.text = "توقف دانلود"
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        Thread {
+            try {
+                download(part)
+            } catch (t: Throwable) {
+                runOnUiThread { mdlT.text = "دانلود قطع شد: " + t.message + " (دوباره بزن تا ادامه پیدا کند)" }
+            } finally {
+                dl = false
+                runOnUiThread {
+                    dlBtn.text = "دانلود خودکار مدل (حدود ۲.۶ گیگ)"
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+        }.start()
+    }
+
+    private fun download(part: File) {
+        var have = if (part.exists()) part.length() else 0L
+        val c = URL(modelUrl).openConnection() as HttpURLConnection
+        c.connectTimeout = 20000
+        c.readTimeout = 30000
+        if (have > 0L) c.setRequestProperty("Range", "bytes=$have-")
+        c.connect()
+        val code = c.responseCode
+        if (code == 416) { finishDownload(part); return }
+        if (code != 200 && code != 206) throw RuntimeException("پاسخ سرور: $code")
+        if (code == 200) have = 0L
+        val total = have + c.contentLengthLong
+        c.inputStream.use { inp ->
+            FileOutputStream(part, code == 206).use { out ->
+                val buf = ByteArray(1 shl 16)
+                var n = 0
+                var got = have
+                var last = 0L
+                while (dl && inp.read(buf).also { n = it } > 0) {
+                    out.write(buf, 0, n)
+                    got += n
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - last > 700) {
+                        last = now
+                        val pc = if (total > 0) (got * 100 / total).toInt() else 0
+                        val mb = got shr 20
+                        val tm = total shr 20
+                        runOnUiThread { mdlT.text = "دانلود: " + pc + "٪ (" + mb + " از " + tm + " مگابایت)" }
+                    }
+                }
+            }
+        }
+        if (!dl) {
+            runOnUiThread { mdlT.text = "دانلود متوقف شد؛ دوباره بزن تا ادامه پیدا کند." }
+            return
+        }
+        if (total > 0 && part.length() < total) throw RuntimeException("فایل ناقص است")
+        finishDownload(part)
+    }
+
+    private fun finishDownload(part: File) {
+        llm.modelFile.delete()
+        part.renameTo(llm.modelFile)
+        loadModel()
+    }
+
     private fun pickModel() {
         startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"
@@ -378,10 +455,13 @@ class MainActivity : Activity() {
         cm.addView(label("مدل هوش مصنوعی محلی", 14f, TX, true))
         mdlT = label("مدلی انتخاب نشده؛ حالت نمایشی فعال است.", 12f, MUT)
         cm.addView(mdlT)
-        val pick = btn("انتخاب فایل مدل (.litertlm)")
+        dlBtn = btn("دانلود خودکار مدل (حدود ۲.۶ گیگ)", true)
+        cm.addView(row(dlBtn))
+        val pick = btn("انتخاب فایل مدل از حافظه (.litertlm)")
         cm.addView(row(pick))
         root.addView(cm)
         pick.setOnClickListener { pickModel() }
+        dlBtn.setOnClickListener { toggleDownload() }
 
         val c5 = card()
         c5.addView(label("پردازنده‌ی گوشی", 14f, TX, true))
@@ -503,5 +583,7 @@ class MainActivity : Activity() {
         setMode(0)
         h.post(hw)
         if (llm.hasModel()) loadModel()
+        else if (File(filesDir, "model.litertlm.part").exists())
+            mdlT.text = "یک دانلود نیمه‌کاره هست؛ دکمه‌ی دانلود را بزن تا ادامه پیدا کند."
     }
 }
