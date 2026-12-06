@@ -40,12 +40,15 @@ class MainActivity : Activity() {
     private val CODETX = 0xFFCFE3FF.toInt()
 
     private val h = Handler(Looper.getMainLooper())
-    private val roles = listOf("برنامه‌ریز", "کدنویس", "تستر", "بازبین")
+    private val roles = listOf("تحلیلگر", "معمار", "کدنویس", "تستر", "امنیت", "رفع‌کننده", "بازبین")
     private val msgs = listOf(
-        "برنامه‌ریز: ایده را به کارهای کوچک تقسیم می‌کند",
-        "کدنویس: کد هر قطعه را می‌نویسد",
-        "تستر: آزمون‌ها را اجرا می‌کند",
-        "بازبین: خطا و امنیت را بررسی می‌کند",
+        "تحلیلگر: نیازها و حالت‌های خاص را فهرست می‌کند",
+        "معمار: ساختار فایل‌ها را طراحی می‌کند",
+        "کدنویس: کد هر فایل را می‌نویسد",
+        "تستر: خطاها را پیدا و آزمون می‌نویسد",
+        "امنیت: مشکلات امنیتی را بررسی می‌کند",
+        "رفع‌کننده: خطاها را اصلاح می‌کند",
+        "بازبین: نتیجه‌ی نهایی را بررسی می‌کند",
         "همه‌ی ایجنت‌ها: پروژه آماده است"
     )
     private var lines = listOf<String>()
@@ -68,6 +71,8 @@ class MainActivity : Activity() {
     private lateinit var mOn: Button
     private lateinit var mTxt: TextView
     private lateinit var alog: TextView
+    private lateinit var als: ScrollView
+    private lateinit var codeSv: ScrollView
     private lateinit var code: TextView
     private lateinit var doneCard: LinearLayout
     private lateinit var tvCpu: TextView
@@ -75,7 +80,7 @@ class MainActivity : Activity() {
     private lateinit var tvTmp: TextView
     private lateinit var limV: TextView
     private lateinit var limT: TextView
-    private var lim = 70
+    private var lim = 100
     private var lastCpu = 0L
     private var lastWall = 0L
     private val llm by lazy { LocalLlm(this) }
@@ -84,6 +89,11 @@ class MainActivity : Activity() {
     private var real = false
     private var realStage = 0
     private var realText = ""
+    @Volatile private var finalCode = ""
+    private val pendLog = StringBuilder()
+    private val pendCode = StringBuilder()
+    private var flushPosted = false
+    private val logSb = StringBuilder()
     private lateinit var mdlT: TextView
     private lateinit var dlBtn: Button
     private lateinit var keyEt: EditText
@@ -182,14 +192,15 @@ class MainActivity : Activity() {
         val p: Int
         val done: Boolean
         if (real) {
-            done = realStage >= 4 && !running
-            p = minOf(100, realStage * 25)
+            done = realStage >= roles.size && !running
+            p = minOf(100, realStage * 100 / roles.size)
         } else {
             val total = lines.size
             p = if (total == 0) 0 else i * 100 / total
             done = total > 0 && i >= total && !running
         }
-        val stage = if (done) 4 else if (real) minOf(3, realStage) else when { p < 20 -> 0; p < 65 -> 1; p < 88 -> 2; else -> 3 }
+        val nr = roles.size
+        val stage = if (done) nr else if (real) minOf(nr - 1, realStage) else minOf(nr - 1, p * nr / 100)
         bar.progress = p
         pct.text = "${p}٪"
         val base = if (mode == 0) 45 else 18
@@ -197,7 +208,7 @@ class MainActivity : Activity() {
         limT.text = "با این حد، ساخت کل پروژه حدود ${base * 100 / lim} دقیقه طول می‌کشد."
         eta.text = if (done) "تمام شد" else "زمان تقریبی: $rem دقیقه"
         status.text = when { done -> "تمام شد"; running -> "در حال کار"; started -> "متوقف"; else -> "آماده" }
-        for (k in 0..3) {
+        for (k in roles.indices) {
             val mark: String; val col: Int
             if (done || k < stage) { mark = "✓ "; col = OK }
             else if (k == stage && started) { mark = "● "; col = ACC }
@@ -205,7 +216,7 @@ class MainActivity : Activity() {
             chips[k].text = mark + roles[k]
             chips[k].setTextColor(col)
         }
-        if (started && stage != lastStage) {
+        if (started && !real && stage != lastStage) {
             lastStage = stage
             logs.add(msgs[stage])
             alog.text = logs.joinToString("\n")
@@ -216,20 +227,41 @@ class MainActivity : Activity() {
 
     private fun reset() {
         h.removeCallbacks(tick)
-        runId++; real = false; realStage = 0; realText = ""
+        runId++; real = false; realStage = 0; realText = ""; finalCode = ""
+        synchronized(pendLog) { pendLog.setLength(0); pendCode.setLength(0) }
+        logSb.setLength(0)
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         running = false; started = false; i = 0; lines = listOf(); lastStage = -1
         logs.clear(); alog.text = "هنوز کاری شروع نشده."
         pz.text = "مکث"
         render()
     }
 
+    private fun splitFiles(src: String): List<Pair<String, String>> {
+        val clean = src.replace(Regex("```[a-zA-Z]*\n?"), "")
+        val re = Regex("(?m)^//// FILE:\\s*(.+)$")
+        val ms = re.findAll(clean).toList()
+        if (ms.isEmpty()) return listOf("Main.kt" to clean.trim())
+        return ms.mapIndexed { k, m ->
+            val start = m.range.last + 1
+            val end = if (k + 1 < ms.size) ms[k + 1].range.first else clean.length
+            m.groupValues[1].trim().trimStart('/') to clean.substring(start, end).trim()
+        }
+    }
+
     private fun saveZip() {
-        if (codeText().isBlank()) { toast("هنوز کدی نوشته نشده"); return }
+        val src = if (real) finalCode.ifBlank { realText } else lines.take(i).joinToString("\n")
+        if (src.isBlank()) { toast("هنوز کدی نوشته نشده"); return }
         val f = File(getExternalFilesDir(null), "project.zip")
+        val seen = HashSet<String>()
         ZipOutputStream(f.outputStream()).use { z ->
-            z.putNextEntry(ZipEntry("Main.kt"))
-            z.write(codeText().toByteArray())
-            z.closeEntry()
+            for ((name, body) in splitFiles(src)) {
+                val nm = name.replace("..", "")
+                if (nm.isBlank() || !seen.add(nm)) continue
+                z.putNextEntry(ZipEntry(nm))
+                z.write(body.toByteArray())
+                z.closeEntry()
+            }
         }
         toast("ZIP ذخیره شد: " + f.absolutePath)
     }
@@ -249,31 +281,93 @@ class MainActivity : Activity() {
 
     private fun codeText() = if (real) realText else lines.take(i).joinToString("\n")
 
+    private fun push(t: String, code: Boolean) {
+        val schedule = synchronized(pendLog) {
+            pendLog.append(t)
+            if (code) pendCode.append(t)
+            if (flushPosted) false else { flushPosted = true; true }
+        }
+        if (schedule) h.postDelayed({ flush() }, 120)
+    }
+
+    private fun showLog() {
+        if (logSb.length > 8000) logSb.delete(0, logSb.length - 6000)
+        alog.text = logSb.toString()
+        als.post { als.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun flush() {
+        val pr = synchronized(pendLog) {
+            val r = Pair(pendLog.toString(), pendCode.toString())
+            pendLog.setLength(0); pendCode.setLength(0); flushPosted = false
+            r
+        }
+        if (pr.first.isNotEmpty()) { logSb.append(pr.first); showLog() }
+        if (pr.second.isNotEmpty()) {
+            realText += pr.second
+            code.text = realText
+            codeSv.post { codeSv.fullScroll(View.FOCUS_DOWN) }
+        }
+    }
+
+    private fun agentPrompt(k: Int, topic: String, r: Array<String>, cap: Int): Pair<String, String> {
+        fun c(s: String) = s.take(cap)
+        return when (k) {
+            0 -> Pair("You are a senior requirements analyst. Reply in Persian. List the key requirements and edge cases as short bullet points (max 6).", "Idea: $topic")
+            1 -> Pair("You are an Android software architect (Kotlin). Reply in Persian, briefly. List the files to create and the job of each file.", "Idea: $topic\nRequirements:\n${c(r[0])}")
+            2 -> Pair("You are an expert Kotlin Android developer. Output only code, no explanations. Start every file with a line exactly like: //// FILE: path/to/File.kt", "Idea: $topic\nRequirements:\n${c(r[0])}\nArchitecture:\n${c(r[1])}\nWrite all the files completely.")
+            3 -> Pair("You are a strict QA engineer. Reply in Persian. Read the code, list concrete bugs and up to 5 test cases.", "Idea: $topic\nCode:\n${c(r[2])}")
+            4 -> Pair("You are a security reviewer. Reply in Persian. List security or privacy problems in the code, briefly.", "Code:\n${c(r[2])}")
+            5 -> Pair("You are an expert Kotlin Android developer. Fix every problem listed. Output only the complete corrected files, each starting with a line exactly like: //// FILE: path/to/File.kt", "Code:\n${c(r[2])}\nBugs and tests:\n${c(r[3])}\nSecurity:\n${c(r[4])}")
+            else -> Pair("You are the final reviewer. Reply in Persian. Say whether the code is ready to use and give a short summary.", "Final code:\n${c(if (r[5].isNotBlank()) r[5] else r[2])}")
+        }
+    }
+
     private fun startAgents(topic: String) {
         val id = ++runId
         val key = apiKey()
         val online = mode == 1 && key.isNotBlank()
+        val cap = if (online) 12000 else 3000
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        als.visibility = View.VISIBLE
+        alog.text = ""
         Thread {
             try {
-                var plan = ""; var codeOut = ""; var test = ""
-                for (k in 0..3) {
+                val res = Array(roles.size) { "" }
+                for (k in roles.indices) {
                     while (!running && id == runId) Thread.sleep(300)
                     if (id != runId) return@Thread
-                    runOnUiThread { realStage = k; render() }
-                    val (sys, prompt) = when (k) {
-                        0 -> "You are a software planner. Reply in Persian. Split the idea into at most 3 short tasks." to "Idea: $topic"
-                        1 -> "You are an expert Kotlin Android developer. Output only code." to "Idea: $topic\nPlan:\n$plan\nWrite the code."
-                        2 -> "You are a tester. Reply in Persian. List up to 3 test cases and any bug you see." to "Idea: $topic\nCode:\n$codeOut"
-                        else -> "You are a code reviewer. Reply in Persian. Report bugs and security issues briefly." to "Idea: $topic\nCode:\n$codeOut\nTests:\n$test"
+                    val isCode = k == 2 || k == 5
+                    runOnUiThread {
+                        realStage = k
+                        render()
+                        logSb.append("\n▶ " + roles[k] + "\n")
+                        showLog()
+                        if (isCode) { realText += "// " + roles[k] + "\n"; code.text = realText }
                     }
-                    val out = if (online) CloudLlm.ask(key, sys, prompt) else llm.ask(sys, prompt)
-                    when (k) { 0 -> plan = out; 1 -> codeOut = out; 2 -> test = out }
+                    val (sys, prompt) = agentPrompt(k, topic, res, cap)
+                    val onChunk: (String) -> Unit = { t ->
+                        if (id == runId) push(t, isCode)
+                        if (lim < 100) Thread.sleep(((100 - lim) / 2).toLong())
+                    }
+                    val out = if (online) CloudLlm.askStream(key, sys, prompt, onChunk) else llm.askStream(sys, prompt, onChunk)
+                    res[k] = out
+                    if (isCode) finalCode = out
                     if (id != runId) return@Thread
-                    runOnUiThread { realText += "// " + roles[k] + "\n" + out + "\n\n"; render() }
+                    push("\n", isCode)
                 }
-                runOnUiThread { realStage = 4; running = false; pz.text = "مکث"; render() }
+                runOnUiThread {
+                    realStage = roles.size; running = false; pz.text = "مکث"
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    render()
+                }
             } catch (t: Throwable) {
-                runOnUiThread { running = false; toast("خطا در مدل: " + t.message); render() }
+                runOnUiThread {
+                    running = false
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    toast("خطا در مدل: " + t.message)
+                    render()
+                }
             }
         }.start()
     }
@@ -416,6 +510,8 @@ class MainActivity : Activity() {
 
         val head = card()
         val hr = LinearLayout(this)
+        hr.gravity = Gravity.CENTER_VERTICAL
+        hr.addView(ImageView(this).apply { setImageResource(R.drawable.logo) }, LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(8) })
         hr.addView(label("کدنویس هوشمند", 18f, TX, true), LinearLayout.LayoutParams(0, -2, 1f))
         status = label("آماده", 13f, MUT)
         hr.addView(status)
@@ -494,10 +590,10 @@ class MainActivity : Activity() {
         c5.addView(gr, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         val lr = LinearLayout(this)
         lr.addView(label("حد مصرف گوشی", 13f, MUT), LinearLayout.LayoutParams(0, -2, 1f))
-        limV = label("70٪", 14f, TX, true)
+        limV = label("100٪", 14f, TX, true)
         lr.addView(limV)
         c5.addView(lr, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
-        val sk = SeekBar(this).apply { min = 30; max = 100; progress = 70 }
+        val sk = SeekBar(this).apply { min = 30; max = 100; progress = 100 }
         sk.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) { lim = p; limV.text = "${p}٪"; render() }
             override fun onStartTrackingTouch(s: SeekBar?) {}
@@ -515,14 +611,24 @@ class MainActivity : Activity() {
         ar.addView(ta)
         c3.addView(ar)
         val cr = LinearLayout(this)
-        for (k in 0..3) {
+        val cr2 = LinearLayout(this)
+        for (k in roles.indices) {
             val c = label("○ " + roles[k], 12f, MUT)
             chips.add(c)
-            cr.addView(c, LinearLayout.LayoutParams(0, -2, 1f))
+            (if (k < 4) cr else cr2).addView(c, LinearLayout.LayoutParams(0, -2, 1f))
         }
         c3.addView(cr, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
-        alog = label("هنوز کاری شروع نشده.", 12f, TX).apply { visibility = View.GONE }
-        c3.addView(alog, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        c3.addView(cr2, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+        alog = label("هنوز کاری شروع نشده.", 11f, CODETX).apply {
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }
+        als = ScrollView(this).apply {
+            background = GradientDrawable().apply { setColor(CODEBG); cornerRadius = dp(10).toFloat() }
+            visibility = View.GONE
+            addView(alog)
+        }
+        c3.addView(als, LinearLayout.LayoutParams(-1, dp(220)).apply { topMargin = dp(8) })
         root.addView(c3)
 
         val c4 = card()
@@ -540,7 +646,8 @@ class MainActivity : Activity() {
             background = GradientDrawable().apply { setColor(CODEBG); cornerRadius = dp(10).toFloat() }
             addView(code)
         }
-        c4.addView(cs, LinearLayout.LayoutParams(-1, dp(220)).apply { topMargin = dp(8) })
+        codeSv = cs
+        c4.addView(cs, LinearLayout.LayoutParams(-1, dp(320)).apply { topMargin = dp(8) })
         root.addView(c4)
 
         doneCard = card()
@@ -555,7 +662,7 @@ class MainActivity : Activity() {
 
         go.setOnClickListener {
             if (running) return@setOnClickListener
-            val resume = started && (if (real) realStage < 4 else i < lines.size)
+            val resume = started && (if (real) realStage < roles.size else i < lines.size)
             if (!resume) {
                 reset()
                 val t = idea.text.toString().ifBlank { "بدون عنوان" }
@@ -570,7 +677,7 @@ class MainActivity : Activity() {
             render()
         }
         pz.setOnClickListener {
-            if (!started || (!real && i >= lines.size) || (real && realStage >= 4)) return@setOnClickListener
+            if (!started || (!real && i >= lines.size) || (real && realStage >= roles.size)) return@setOnClickListener
             running = !running
             pz.text = if (running) "مکث" else "ادامه"
             if (running && !real) h.post(tick)
@@ -580,7 +687,7 @@ class MainActivity : Activity() {
         mOff.setOnClickListener { setMode(0) }
         mOn.setOnClickListener { setMode(1) }
         ta.setOnClickListener {
-            alog.visibility = if (alog.visibility == View.GONE) View.VISIBLE else View.GONE
+            als.visibility = if (als.visibility == View.GONE) View.VISIBLE else View.GONE
         }
         fs.setOnClickListener {
             val tv = TextView(this).apply {

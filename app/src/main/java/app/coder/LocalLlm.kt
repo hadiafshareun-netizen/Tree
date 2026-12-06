@@ -6,6 +6,9 @@ import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.Message
+import com.google.ai.edge.litertlm.MessageCallback
+import java.util.concurrent.CountDownLatch
 import java.io.File
 
 class LocalLlm(private val ctx: Context) {
@@ -32,6 +35,32 @@ class LocalLlm(private val ctx: Context) {
         val e = engine ?: throw IllegalStateException("مدل بارگذاری نشده")
         val cfg = ConversationConfig(systemInstruction = Contents.of(system))
         return e.createConversation(cfg).use { it.sendMessage(prompt).toString() }
+    }
+
+    @Synchronized
+    fun askStream(system: String, prompt: String, onChunk: (String) -> Unit): String {
+        val e = engine ?: throw IllegalStateException("مدل بارگذاری نشده")
+        val sb = StringBuilder()
+        var err: Throwable? = null
+        val latch = CountDownLatch(1)
+        val conv = e.createConversation(ConversationConfig(systemInstruction = Contents.of(system)))
+        try {
+            conv.sendMessageAsync(prompt, object : MessageCallback {
+                override fun onMessage(message: Message) {
+                    val t = message.toString()
+                    sb.append(t)
+                    onChunk(t)
+                }
+                override fun onDone() { latch.countDown() }
+                override fun onError(throwable: Throwable) { err = throwable; latch.countDown() }
+            })
+            latch.await()
+        } finally {
+            conv.close()
+        }
+        val e2 = err
+        if (e2 != null) throw e2
+        return sb.toString()
     }
 
     @Synchronized
