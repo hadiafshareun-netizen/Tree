@@ -13,6 +13,7 @@ import java.io.File
 
 class LocalLlm(private val ctx: Context) {
     private var engine: Engine? = null
+    var backendName = ""
 
     val modelFile: File get() = File(ctx.filesDir, "model.litertlm")
 
@@ -27,7 +28,13 @@ class LocalLlm(private val ctx: Context) {
             e.initialize()
             return e
         }
-        engine = try { make(Backend.GPU()) } catch (t: Throwable) { make(Backend.CPU()) }
+        try {
+            engine = make(Backend.GPU())
+            backendName = "GPU"
+        } catch (t: Throwable) {
+            engine = make(Backend.CPU())
+            backendName = "CPU"
+        }
     }
 
     @Synchronized

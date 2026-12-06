@@ -2,7 +2,15 @@ package app.coder
 
 import android.app.Activity
 import android.app.ActivityManager
+import android.app.AlertDialog
 import android.app.Dialog
+import android.content.BroadcastReceiver
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings
+import android.util.Base64
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import android.content.Context
 import android.content.IntentFilter
 import android.os.BatteryManager
@@ -43,14 +51,17 @@ class MainActivity : Activity() {
     private val CODETX = 0xFFCFE3FF.toInt()
 
     private val h = Handler(Looper.getMainLooper())
-    private val roles = listOf("تحلیلگر", "معمار", "کدنویس", "تستر", "امنیت", "رفع‌کننده", "بازبین")
+    private val roles = listOf("تحلیلگر", "معمار", "طراح رابط", "کدنویس", "بازرس کد", "تستر", "امنیت", "رفع‌کننده", "کامپایل‌چک", "بازبین")
     private val msgs = listOf(
         "تحلیلگر: نیازها و حالت‌های خاص را فهرست می‌کند",
         "معمار: ساختار فایل‌ها را طراحی می‌کند",
+        "طراح رابط: صفحه‌ها و دکمه‌ها را مشخص می‌کند",
         "کدنویس: کد هر فایل را می‌نویسد",
+        "بازرس کد: منطق و خطاهای احتمالی را بررسی می‌کند",
         "تستر: خطاها را پیدا و آزمون می‌نویسد",
         "امنیت: مشکلات امنیتی را بررسی می‌کند",
         "رفع‌کننده: خطاها را اصلاح می‌کند",
+        "کامپایل‌چک: مثل کامپایلر کد را وارسی می‌کند",
         "بازبین: نتیجه‌ی نهایی را بررسی می‌کند",
         "همه‌ی ایجنت‌ها: پروژه آماده است"
     )
@@ -100,8 +111,14 @@ class MainActivity : Activity() {
     private lateinit var mdlT: TextView
     private lateinit var dlBtn: Button
     private lateinit var keyEt: EditText
-    private lateinit var ghEt: EditText
     @Volatile private var building = false
+    private lateinit var tmxT: TextView
+    private lateinit var preciseSw: Switch
+    private val projDirs = ArrayList<File?>()
+    private val projNames = ArrayList<String>()
+    private lateinit var projAdapter: ArrayAdapter<String>
+    private var curFiles: Map<String, String> = emptyMap()
+    private var attempt = 0
     @Volatile private var dl = false
     private val modelUrl = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm"
 
@@ -254,21 +271,36 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun zipSource(): String =
+        if (real) finalCode.ifBlank { realText } else lines.take(i).joinToString("\n")
+
     private fun saveZip() {
-        val src = if (real) finalCode.ifBlank { realText } else lines.take(i).joinToString("\n")
-        if (src.isBlank()) { toast("هنوز کدی نوشته نشده"); return }
-        val f = File(getExternalFilesDir(null), "project.zip")
-        val seen = HashSet<String>()
-        ZipOutputStream(f.outputStream()).use { z ->
-            for ((name, body) in splitFiles(src)) {
-                val nm = name.replace("..", "")
-                if (nm.isBlank() || !seen.add(nm)) continue
-                z.putNextEntry(ZipEntry(nm))
-                z.write(body.toByteArray())
-                z.closeEntry()
+        if (zipSource().isBlank()) { toast("هنوز کدی نوشته نشده"); return }
+        startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/zip"
+            putExtra(Intent.EXTRA_TITLE, "project.zip")
+        }, 78)
+    }
+
+    private fun writeZip(u: Uri) {
+        try {
+            val seen = HashSet<String>()
+            contentResolver.openOutputStream(u)!!.use { os ->
+                ZipOutputStream(os).use { z ->
+                    for ((name, body) in splitFiles(zipSource())) {
+                        val nm = name.replace("..", "").trimStart('/')
+                        if (nm.isBlank() || !seen.add(nm)) continue
+                        z.putNextEntry(ZipEntry(nm))
+                        z.write(body.toByteArray())
+                        z.closeEntry()
+                    }
+                }
             }
+            toast("ZIP در مسیر انتخابی ذخیره شد")
+        } catch (t: Throwable) {
+            toast("ذخیره‌ی ZIP ناموفق: " + t.message)
         }
-        toast("ZIP ذخیره شد: " + f.absolutePath)
     }
 
     private fun review() {
@@ -315,24 +347,32 @@ class MainActivity : Activity() {
         }
     }
 
+    private val androidRules = "The result is one single Android app written in Java 8 syntax. Package: com.example.generated. Entry activity class: MainActivity extends android.app.Activity. Use only android.* and java.* APIs, no external libraries, no lambdas, no method references, no streams, no var. Build the UI in code (no XML resources). One public class per file; file path: src/com/example/generated/ClassName.java. "
+
+    private fun curCode(r: Array<String>) = if (r[8].isNotBlank()) r[8] else if (r[7].isNotBlank()) r[7] else r[3]
+
     private fun agentPrompt(k: Int, topic: String, r: Array<String>, cap: Int): Pair<String, String> {
         fun c(s: String) = s.take(cap)
         return when (k) {
             0 -> Pair("You are a senior requirements analyst. Reply in Persian. List the key requirements and edge cases as short bullet points (max 6).", "Idea: $topic")
-            1 -> Pair(androidRules + "You are an Android software architect (Kotlin). Reply in Persian, briefly. List the files to create and the job of each file.", "Idea: $topic\nRequirements:\n${c(r[0])}")
-            2 -> Pair(androidRules + "You are an expert Kotlin Android developer. Output only code, no explanations. Start every file with a line exactly like: //// FILE: path/to/File.kt", "Idea: $topic\nRequirements:\n${c(r[0])}\nArchitecture:\n${c(r[1])}\nWrite all the files completely.")
-            3 -> Pair("You are a strict QA engineer. Reply in Persian. Read the code, list concrete bugs and up to 5 test cases.", "Idea: $topic\nCode:\n${c(r[2])}")
-            4 -> Pair("You are a security reviewer. Reply in Persian. List security or privacy problems in the code, briefly.", "Code:\n${c(r[2])}")
-            5 -> Pair(androidRules + "You are an expert Kotlin Android developer. Fix every problem listed. Output only the complete corrected files, each starting with a line exactly like: //// FILE: path/to/File.kt", "Code:\n${c(r[2])}\nBugs and tests:\n${c(r[3])}\nSecurity:\n${c(r[4])}")
-            else -> Pair("You are the final reviewer. Reply in Persian. Say whether the code is ready to use and give a short summary.", "Final code:\n${c(if (r[5].isNotBlank()) r[5] else r[2])}")
+            1 -> Pair(androidRules + "You are an Android software architect. Reply in Persian, briefly. List the files to create and the job of each file.", "Idea: $topic\nRequirements:\n${c(r[0])}")
+            2 -> Pair("You are a mobile UI designer. Reply in Persian, briefly. Describe the screens, widgets and their layout in code-friendly terms.", "Idea: $topic\nRequirements:\n${c(r[0])}\nArchitecture:\n${c(r[1])}")
+            3 -> Pair(androidRules + "You are an expert Java Android developer. Output only code, no explanations. Start every file with a line exactly like: //// FILE: src/com/example/generated/ClassName.java", "Idea: $topic\nRequirements:\n${c(r[0])}\nArchitecture:\n${c(r[1])}\nUI:\n${c(r[2])}\nWrite all the files completely.")
+            4 -> Pair("You are a meticulous code inspector. Reply in Persian. Find logic errors, missing imports, wrong Android API usage and Java 8 problems such as lambdas. List concrete problems.", "Code:\n${c(r[3])}")
+            5 -> Pair("You are a strict QA engineer. Reply in Persian. Read the code, list concrete bugs and up to 5 test cases.", "Idea: $topic\nCode:\n${c(r[3])}")
+            6 -> Pair("You are a security reviewer. Reply in Persian. List security or privacy problems in the code, briefly.", "Code:\n${c(r[3])}")
+            7 -> Pair(androidRules + "You are an expert Java Android developer. Fix every problem listed. Output only the complete corrected files, each starting with a line exactly like: //// FILE: src/com/example/generated/ClassName.java", "Code:\n${c(r[3])}\nInspector:\n${c(r[4])}\nBugs and tests:\n${c(r[5])}\nSecurity:\n${c(r[6])}")
+            8 -> Pair(androidRules + "Act as the Java compiler (ecj, Java 8, android.jar). Check the code for compile errors: syntax, missing imports, undefined symbols, lambdas. Output only the complete corrected files, each starting with a line exactly like: //// FILE: src/com/example/generated/ClassName.java", "Code:\n${c(if (r[7].isNotBlank()) r[7] else r[3])}")
+            else -> Pair("You are the final reviewer. Reply in Persian. Say whether the code is ready to use and give a short summary.", "Final code:\n${c(curCode(r))}")
         }
     }
 
-    private fun startAgents(topic: String) {
+    private fun startAgents(topic: String, ideaText: String, dir: File?) {
         val id = ++runId
         val key = apiKey()
         val online = mode == 1 && key.isNotBlank()
         val cap = if (online) 12000 else 3000
+        val precise = preciseSw.isChecked
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         als.visibility = View.VISIBLE
         alog.text = ""
@@ -342,7 +382,8 @@ class MainActivity : Activity() {
                 for (k in roles.indices) {
                     while (!running && id == runId) Thread.sleep(300)
                     if (id != runId) return@Thread
-                    val isCode = k == 2 || k == 5
+                    if (!precise && (k == 2 || k == 4 || k == 6 || k == 8)) continue
+                    val isCode = k == 3 || k == 7 || k == 8
                     runOnUiThread {
                         realStage = k
                         render()
@@ -357,10 +398,11 @@ class MainActivity : Activity() {
                     }
                     val out = if (online) CloudLlm.askStream(key, sys, prompt, onChunk) else llm.askStream(sys, prompt, onChunk)
                     res[k] = out
-                    if (isCode) finalCode = out
+                    if (isCode && (finalCode.isBlank() || out.contains("//// FILE:"))) finalCode = out
                     if (id != runId) return@Thread
                     push("\n", isCode)
                 }
+                saveProject(ideaText, dir)
                 runOnUiThread {
                     realStage = roles.size; running = false; pz.text = "مکث"
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -377,8 +419,6 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private val androidRules = "The result is one single-module Android app. Package: com.example.generated. Entry activity class: MainActivity (extends android.app.Activity). Use only Android SDK APIs, no external libraries, build the UI in code (no layout XML). Put every file under app/src/main/java/com/example/generated/. "
-
     private fun logLine(t: String) {
         runOnUiThread { logSb.append(t).append("\n"); als.visibility = View.VISIBLE; showLog() }
     }
@@ -386,28 +426,13 @@ class MainActivity : Activity() {
     private fun normalize(fs: List<Pair<String, String>>): Map<String, String> {
         val out = LinkedHashMap<String, String>()
         for ((n0, b0) in fs) {
-            var n = n0.trim()
+            val base = n0.trim().substringAfterLast('/')
+            if (!base.endsWith(".java")) continue
             var b = b0
-            if (!n.startsWith("app/")) n = "app/src/main/java/com/example/generated/" + n.substringAfterLast('/')
-            if (n.endsWith(".kt") && !Regex("(?m)^\\s*package\\s+").containsMatchIn(b)) b = "package com.example.generated\n\n" + b
-            out[n] = b
+            if (!Regex("(?m)^\\s*package\\s+").containsMatchIn(b)) b = "package com.example.generated;\n\n" + b
+            out["src/com/example/generated/" + base] = b
         }
         return out
-    }
-
-    private fun templateFiles(): Map<String, ByteArray> {
-        val m = LinkedHashMap<String, ByteArray>()
-        val names = listOf(
-            "settings.gradle.kts" to "settings.gradle.kts",
-            "root.gradle.kts" to "build.gradle.kts",
-            "gradle.properties" to "gradle.properties",
-            "app.gradle.kts" to "app/build.gradle.kts",
-            "manifest.xml" to "app/src/main/AndroidManifest.xml",
-            "workflow.yml" to ".github/workflows/build.yml",
-            "debug.keystore" to "app/debug.keystore"
-        )
-        for ((a, p) in names) m[p] = assets.open("template/" + a).use { it.readBytes() }
-        return m
     }
 
     private fun askFix(files: Map<String, String>, err: String): Map<String, String>? {
@@ -415,9 +440,8 @@ class MainActivity : Activity() {
         val online = mode == 1 && key.isNotBlank()
         if (!online && !modelReady) return null
         val cap = if (online) 12000 else 3000
-        val code = files.entries.filter { it.key.endsWith(".kt") }
-            .joinToString("\n") { "//// FILE: " + it.key + "\n" + it.value }.take(cap)
-        val sys = androidRules + "You are an expert Kotlin Android developer. The project failed to build. Fix the code. Output only the complete corrected files, each starting with a line exactly like: //// FILE: path/to/File.kt"
+        val code = files.entries.joinToString("\n") { "//// FILE: " + it.key + "\n" + it.value }.take(cap)
+        val sys = androidRules + "You are an expert Java Android developer. The project failed to build. Fix the code. Output only the complete corrected files, each starting with a line exactly like: //// FILE: src/com/example/generated/ClassName.java"
         val prompt = "Code:\n" + code + "\nBuild errors:\n" + err.take(2500)
         val onChunk: (String) -> Unit = { t -> push(t, false) }
         val out = if (online) CloudLlm.askStream(key, sys, prompt, onChunk) else llm.askStream(sys, prompt, onChunk)
@@ -436,60 +460,206 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun runBuild(tok: String, start: Map<String, String>) {
-        val gb = GitHubBuilder(tok)
-        logLine("◆ اتصال به گیت‌هاب...")
-        val user = gb.login()
-        val repo = "coder-build-" + SimpleDateFormat("yyMMdd-HHmm", Locale.US).format(Date())
-        gb.createRepo(repo)
-        logLine("◆ مخزن خصوصی ساخته شد: " + repo)
-        val tpl = templateFiles()
-        var files = start
-        var up = start
-        for (attempt in 1..3) {
-            logLine("◆ ارسال فایل‌ها (تلاش " + attempt + " از ۳)")
-            if (attempt == 1) for ((p, b) in tpl) gb.putFile(user, repo, p, b)
-            for ((p, b) in up) gb.putFile(user, repo, p, b.toByteArray())
-            val before = gb.latestRunId(user, repo)
-            gb.dispatch(user, repo)
-            logLine("◆ ساخت شروع شد؛ چند دقیقه صبر کن...")
-            val (rid, concl) = gb.waitRun(user, repo, before) { logLine(it) }
-            if (concl == "success") {
-                logLine("✓ ساخت موفق بود؛ دانلود APK...")
-                val f = File(getExternalFilesDir(null), "app-debug.apk")
-                f.writeBytes(gb.apkBytes(user, repo, rid))
-                logLine("✓ APK آماده شد؛ صفحه‌ی نصب باز می‌شود.")
-                runOnUiThread { installApk(f) }
-                return
-            }
-            val err = gb.failureLog(user, repo, rid)
-            logLine("✗ ساخت ناموفق:\n" + err.take(900))
-            if (attempt == 3) { logLine("بعد از ۳ تلاش ساخت موفق نشد."); return }
-            logLine("◆ ایجنت رفع‌کننده خطا را اصلاح می‌کند...")
-            val fixed = askFix(files, err)
-            if (fixed == null) { logLine("برای اصلاح خودکار باید مدل محلی آماده یا کلید API وارد شده باشد."); return }
-            files = files + fixed
-            up = fixed
+    // ---------- پروژه‌ها ----------
+    private fun projRoot() = File(filesDir, "projects").apply { mkdirs() }
+
+    private fun readMeta(d: File): Pair<String, String> = try {
+        val j = JSONObject(File(d, "meta.json").readText())
+        Pair(j.optString("name", "بدون نام"), j.optString("idea", ""))
+    } catch (t: Throwable) {
+        Pair("بدون نام", "")
+    }
+
+    private fun refreshProjects(select: Int) {
+        projDirs.clear(); projNames.clear()
+        projDirs.add(null); projNames.add("پروژه‌ی جدید")
+        val ds = projRoot().listFiles()?.filter { it.isDirectory }?.sortedByDescending { it.name } ?: emptyList()
+        for (d in ds) { projDirs.add(d); projNames.add(readMeta(d).first) }
+        projAdapter.notifyDataSetChanged()
+        proj.setSelection(minOf(select, projNames.size - 1))
+    }
+
+    private fun projectText(d: File): String {
+        val root = File(d, "files")
+        val sb = StringBuilder()
+        root.walkTopDown().filter { it.isFile }.sortedBy { it.path }.forEach { f ->
+            sb.append("//// FILE: ").append(f.relativeTo(root).path).append("\n").append(f.readText()).append("\n\n")
         }
+        return sb.toString()
+    }
+
+    private fun saveProject(ideaText: String, dir: File?) {
+        val files = normalize(splitFiles(finalCode.ifBlank { realText }))
+        if (files.isEmpty()) return
+        val d = dir ?: File(projRoot(), SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()))
+        File(d, "files").deleteRecursively()
+        File(d, "files").mkdirs()
+        for ((p, b) in files) {
+            val f = File(d, "files/" + p)
+            f.parentFile?.mkdirs()
+            f.writeText(b)
+        }
+        val name = if (dir != null) readMeta(dir).first else ideaText.take(40).ifBlank { "پروژه" }
+        File(d, "meta.json").writeText(JSONObject().put("name", name).put("idea", ideaText).toString())
+        runOnUiThread { refreshProjects(if (dir != null) projDirs.indexOf(dir).coerceAtLeast(0) else 1) }
+    }
+
+    private fun openProject() {
+        val d = projDirs.getOrNull(proj.selectedItemPosition)
+        if (d == null) { toast("پروژه‌ی جدید انتخاب شده؛ یکی از پروژه‌های ذخیره‌شده را انتخاب کن"); return }
+        val text = projectText(d)
+        reset()
+        real = true; realStage = roles.size; started = true; running = false
+        realText = text; finalCode = text
+        idea.setText(readMeta(d).second)
+        render()
+    }
+
+    private fun deleteProject() {
+        val d = projDirs.getOrNull(proj.selectedItemPosition)
+        if (d == null) { toast("پروژه‌ای برای حذف انتخاب نشده"); return }
+        AlertDialog.Builder(this)
+            .setMessage("«" + readMeta(d).first + "» برای همیشه حذف شود؟")
+            .setPositiveButton("حذف") { _, _ -> d.deleteRecursively(); refreshProjects(0) }
+            .setNegativeButton("انصراف", null)
+            .show()
+    }
+
+    // ---------- ساخت APK با Termux ----------
+    private fun manifestXml() = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n" +
+        "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"com.example.generated\">\n" +
+        "    <application android:label=\"برنامه ساخته‌شده\" android:theme=\"@android:style/Theme.Material.Light.NoActionBar\">\n" +
+        "        <activity android:name=\".MainActivity\" android:exported=\"true\">\n" +
+        "            <intent-filter>\n" +
+        "                <action android:name=\"android.intent.action.MAIN\" />\n" +
+        "                <category android:name=\"android.intent.category.LAUNCHER\" />\n" +
+        "            </intent-filter>\n" +
+        "        </activity>\n" +
+        "    </application>\n" +
+        "</manifest>\n"
+
+    private fun buildScript(b64: String) = listOf(
+        "set -e",
+        "W=\"\$HOME/coder-build\"; rm -rf \"\$W\"; mkdir -p \"\$W\"; cd \"\$W\"",
+        "echo '" + b64 + "' | base64 -d > p.zip",
+        "unzip -q p.zip -d proj",
+        "AJ=\"\$PREFIX/share/aapt/android.jar\"",
+        "[ -f \"\$AJ\" ] || AJ=\"\$(find \"\$PREFIX\" -name android.jar 2>/dev/null | head -n 1)\"",
+        "[ -n \"\$AJ\" ] || { echo 'android.jar not found; reinstall tools' >&2; exit 3; }",
+        "mkdir -p classes",
+        "ecj -source 1.8 -target 1.8 -nowarn -cp \"\$AJ\" -d classes \$(find proj/src -name '*.java')",
+        "if command -v d8 >/dev/null 2>&1; then d8 --lib \"\$AJ\" --min-api 26 --output . \$(find classes -name '*.class'); else dx --dex --output=classes.dex classes; fi",
+        "aapt2 link -o base.apk -I \"\$AJ\" --manifest proj/AndroidManifest.xml --min-sdk-version 26 --target-sdk-version 29",
+        "zip -q -j base.apk classes.dex",
+        "KS=\"\$HOME/.coder-ks.jks\"",
+        "[ -f \"\$KS\" ] || keytool -genkeypair -keystore \"\$KS\" -storepass android -keypass android -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=Coder' >/dev/null 2>&1",
+        "apksigner sign --ks \"\$KS\" --ks-pass pass:android --key-pass pass:android --out app.apk base.apk",
+        "cp app.apk /sdcard/Download/coder-app.apk 2>/dev/null || true",
+        "echo APKB64:",
+        "base64 -w0 app.apk",
+        "echo"
+    ).joinToString("\n")
+
+    private val setupScript = listOf(
+        "set -e",
+        "export DEBIAN_FRONTEND=noninteractive",
+        "apt-get update -y",
+        "apt-get install -y -o Dpkg::Options::=--force-confold openjdk-17 aapt2 dx ecj apksigner zip unzip",
+        "AJ=\"\$(find \"\$PREFIX\" -name android.jar 2>/dev/null | head -n 1)\"",
+        "if [ -z \"\$AJ\" ]; then apt-get install -y -o Dpkg::Options::=--force-confold aapt; fi",
+        "echo SETUP_OK"
+    ).joinToString("\n")
+
+    private fun hasTermuxPerm() = checkSelfPermission(TermuxBuilder.PERM) == PackageManager.PERMISSION_GRANTED
+
+    private fun runTermux(script: String, tag: Int): Boolean {
+        if (!TermuxBuilder.isInstalled(this)) { toast("Termux نصب نیست"); return false }
+        if (!hasTermuxPerm()) {
+            toast("اول دکمه‌ی «دسترسی اجرای دستور» را بزن و اجازه بده")
+            return false
+        }
+        return try {
+            TermuxBuilder.run(this, script, tag)
+            true
+        } catch (t: Throwable) {
+            toast("اجرای Termux ناموفق: " + t.message)
+            false
+        }
+    }
+
+    private fun makeBuildZip(files: Map<String, String>): ByteArray {
+        val bo = ByteArrayOutputStream()
+        ZipOutputStream(bo).use { z ->
+            z.putNextEntry(ZipEntry("AndroidManifest.xml"))
+            z.write(manifestXml().toByteArray())
+            z.closeEntry()
+            for ((p, b) in files) {
+                z.putNextEntry(ZipEntry(p))
+                z.write(b.toByteArray())
+                z.closeEntry()
+            }
+        }
+        return bo.toByteArray()
+    }
+
+    private fun sendBuild() {
+        logLine("◆ ارسال پروژه به Termux (تلاش " + attempt + " از ۳)...")
+        val b64 = Base64.encodeToString(makeBuildZip(curFiles), Base64.NO_WRAP)
+        if (b64.length > 110000) { logLine("پروژه برای ساخت مستقیم بزرگ است."); building = false; return }
+        if (!runTermux(buildScript(b64), 2)) building = false
     }
 
     private fun buildApk() {
         if (building) { toast("یک ساخت در حال انجام است"); return }
-        val tok = getSharedPreferences("cfg", MODE_PRIVATE).getString("gh", "") ?: ""
-        if (tok.isBlank()) { toast("اول توکن گیت‌هاب را وارد و ذخیره کن"); return }
         val src = if (real) finalCode.ifBlank { realText } else lines.take(i).joinToString("\n")
         val files = normalize(splitFiles(src))
         if (files.values.none { it.contains("class MainActivity") }) {
-            toast("کد پروژه کلاس MainActivity ندارد؛ APK ساخته نمی‌شود")
+            toast("کد پروژه کلاس MainActivity (جاوا) ندارد؛ APK ساخته نمی‌شود")
             return
         }
+        curFiles = files
+        attempt = 1
         building = true
+        sendBuild()
+    }
+
+    private fun onTermuxResult(tag: Int, code: Int, out: String, err: String, errmsg: String?) {
+        if (tag == 1) {
+            if (out.contains("SETUP_OK")) logLine("✓ ابزارهای ساخت نصب شدند.")
+            else logLine("✗ نصب ابزار ناموفق:\n" + (err + "\n" + out + (errmsg ?: "")).trim().takeLast(700))
+            return
+        }
+        if (tag != 2) return
+        if (out.contains("APKB64:")) {
+            try {
+                val b = Base64.decode(out.substringAfter("APKB64:").trim(), Base64.DEFAULT)
+                val f = File(getExternalFilesDir(null), "app-debug.apk")
+                f.writeBytes(b)
+                logLine("✓ APK ساخته شد (" + (b.size / 1024) + " کیلوبایت). یک کپی هم در Downloads به نام coder-app.apk هست.")
+                building = false
+                installApk(f)
+                return
+            } catch (t: Throwable) {
+                logLine("خطا در خواندن APK: " + t.message)
+            }
+        }
+        val e = (err + "\n" + out + "\n" + (errmsg ?: "")).trim().takeLast(1500)
+        logLine("✗ ساخت ناموفق (کد " + code + "):\n" + e.take(900))
+        if (attempt >= 3) { logLine("بعد از ۳ تلاش ساخت موفق نشد."); building = false; return }
+        logLine("◆ ایجنت رفع‌کننده خطا را اصلاح می‌کند...")
         Thread {
             try {
-                runBuild(tok, files)
+                val fixed = askFix(curFiles, e)
+                if (fixed == null || fixed.isEmpty()) {
+                    logLine("اصلاح خودکار ممکن نشد؛ مدل محلی یا کلید API لازم است.")
+                    building = false
+                } else {
+                    curFiles = curFiles + fixed
+                    attempt++
+                    runOnUiThread { sendBuild() }
+                }
             } catch (t: Throwable) {
-                logLine("خطا: " + t.message)
-            } finally {
+                logLine("خطا در اصلاح: " + t.message)
                 building = false
             }
         }.start()
@@ -576,7 +746,9 @@ class MainActivity : Activity() {
     override fun onActivityResult(r: Int, c: Int, d: Intent?) {
         super.onActivityResult(r, c, d)
         val u = d?.data ?: return
-        if (r != 77 || c != RESULT_OK) return
+        if (c != RESULT_OK) return
+        if (r == 78) { writeZip(u); return }
+        if (r != 77) return
         mdlT.text = "در حال کپی مدل..."
         Thread {
             try {
@@ -613,12 +785,20 @@ class MainActivity : Activity() {
             try {
                 llm.load()
                 modelReady = true
-                runOnUiThread { mdlT.text = "مدل آماده است (آفلاین)." }
+                runOnUiThread { mdlT.text = "مدل آماده است (آفلاین، " + llm.backendName + ")." }
             } catch (t: Throwable) {
                 modelReady = false
                 runOnUiThread { mdlT.text = "خطا در بارگذاری مدل: " + t.message }
             }
         }.start()
+    }
+
+    override fun onRequestPermissionsResult(rc: Int, perms: Array<out String>, res: IntArray) {
+        super.onRequestPermissionsResult(rc, perms, res)
+        if (rc == 5 && (res.isEmpty() || res[0] != PackageManager.PERMISSION_GRANTED)) {
+            toast("از تنظیمات برنامه، دسترسی «اجرای دستور در Termux» را روشن کن")
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + packageName)))
+        }
     }
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
@@ -654,11 +834,14 @@ class MainActivity : Activity() {
 
         val c1 = card()
         c1.addView(label("پروژه", 14f, TX, true))
-        proj = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item,
-                listOf("پروژه‌ی جدید", "فروشگاه آنلاین (به‌روزرسانی)", "دفترچه یادداشت (به‌روزرسانی)"))
-        }
+        projAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, projNames)
+        proj = Spinner(this).apply { adapter = projAdapter }
         c1.addView(proj)
+        val openB = btn("باز کردن پروژه")
+        val delB = btn("حذف پروژه")
+        c1.addView(row(openB, delB))
+        openB.setOnClickListener { openProject() }
+        delB.setOnClickListener { deleteProject() }
         idea = EditText(this).apply { hint = "ایده‌ات را بنویس"; minLines = 2; gravity = Gravity.TOP or Gravity.START }
         c1.addView(idea)
         val go = btn("شروع", true)
@@ -687,22 +870,22 @@ class MainActivity : Activity() {
         }
         root.addView(c2)
 
-        val cg = card()
-        cg.addView(label("ساخت APK (از طریق گیت‌هاب)", 14f, TX, true))
-        cg.addView(label("توکن گیت‌هاب با دسترسی repo و workflow لازم است. برای هر ساخت یک مخزن خصوصی جدید ساخته می‌شود.", 12f, MUT))
-        ghEt = EditText(this).apply {
-            hint = "توکن گیت‌هاب"
-            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setText(this@MainActivity.getSharedPreferences("cfg", MODE_PRIVATE).getString("gh", ""))
+        val ct = card()
+        ct.addView(label("ساخت APK روی گوشی (با Termux)", 14f, TX, true))
+        tmxT = label("یک‌بار این دستور را داخل Termux بزن، بعد Termux را ببند و دوباره باز کن:\nmkdir -p ~/.termux && echo 'allow-external-apps=true' >> ~/.termux/termux.properties\nسپس دو دکمه‌ی زیر را به ترتیب بزن. برنامه‌های ساخته‌شده با جاوا هستند.", 12f, MUT)
+        ct.addView(tmxT)
+        val permB = btn("۱. دسترسی اجرای دستور در Termux")
+        val setupB = btn("۲. آماده‌سازی ابزارها (یک‌بار، چند دقیقه)")
+        ct.addView(row(permB))
+        ct.addView(row(setupB))
+        root.addView(ct)
+        permB.setOnClickListener {
+            if (hasTermuxPerm()) toast("دسترسی قبلاً داده شده")
+            else requestPermissions(arrayOf(TermuxBuilder.PERM), 5)
         }
-        cg.addView(ghEt)
-        val saveGh = btn("ذخیره توکن")
-        cg.addView(row(saveGh))
-        saveGh.setOnClickListener {
-            getSharedPreferences("cfg", MODE_PRIVATE).edit().putString("gh", ghEt.text.toString().trim()).apply()
-            toast("توکن ذخیره شد")
+        setupB.setOnClickListener {
+            if (runTermux(setupScript, 1)) logLine("◆ نصب ابزارها در Termux شروع شد؛ چند دقیقه صبر کن...")
         }
-        root.addView(cg)
 
         val cm = card()
         cm.addView(label("مدل هوش مصنوعی محلی", 14f, TX, true))
@@ -750,6 +933,8 @@ class MainActivity : Activity() {
         val ta = btn("دیدن کار ایجنت‌ها")
         ar.addView(ta)
         c3.addView(ar)
+        preciseSw = Switch(this).apply { text = "حالت دقیق (همه‌ی ۱۰ ایجنت)"; isChecked = true }
+        c3.addView(preciseSw)
         val cr = LinearLayout(this)
         val cr2 = LinearLayout(this)
         for (k in roles.indices) {
@@ -811,7 +996,10 @@ class MainActivity : Activity() {
                 val t = idea.text.toString().ifBlank { "بدون عنوان" }
                 val key = apiKey()
                 if (mode == 1 && key.isBlank()) toast("کلید API نداری؛ از مدل محلی استفاده می‌شود.")
-                if (modelReady || (mode == 1 && key.isNotBlank())) { real = true; startAgents(t) }
+                val pd = projDirs.getOrNull(proj.selectedItemPosition)
+                val existing = if (pd != null) projectText(pd) else ""
+                val topic = if (existing.isNotBlank()) "Existing project files:\n" + existing.take(if (mode == 1 && key.isNotBlank()) 8000 else 2500) + "\nChange request: " + t else t
+                if (modelReady || (mode == 1 && key.isNotBlank())) { real = true; startAgents(topic, t, pd) }
                 else lines = demo(t, proj.selectedItem.toString())
             }
             started = true; running = true
@@ -850,6 +1038,19 @@ class MainActivity : Activity() {
 
         setMode(0)
         h.post(hw)
+        refreshProjects(0)
+        registerReceiver(object : BroadcastReceiver() {
+            override fun onReceive(c: Context?, i: Intent?) {
+                val b = i?.getBundleExtra("result")
+                onTermuxResult(
+                    i?.getIntExtra("tag", 0) ?: 0,
+                    b?.getInt("exitCode", -1) ?: -1,
+                    b?.getString("stdout") ?: "",
+                    b?.getString("stderr") ?: "",
+                    b?.getString("errmsg")
+                )
+            }
+        }, IntentFilter(TermuxBuilder.ACTION_RESULT), Context.RECEIVER_NOT_EXPORTED)
         if (llm.hasModel()) loadModel()
         else if (File(filesDir, "model.litertlm.part").exists())
             mdlT.text = "یک دانلود نیمه‌کاره هست؛ دکمه‌ی دانلود را بزن تا ادامه پیدا کند."
