@@ -1,7 +1,13 @@
 package app.coder
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.Dialog
+import android.content.Context
+import android.content.IntentFilter
+import android.os.BatteryManager
+import android.os.Process
+import android.os.SystemClock
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -60,6 +66,35 @@ class MainActivity : Activity() {
     private lateinit var alog: TextView
     private lateinit var code: TextView
     private lateinit var doneCard: LinearLayout
+    private lateinit var tvCpu: TextView
+    private lateinit var tvRam: TextView
+    private lateinit var tvTmp: TextView
+    private lateinit var limV: TextView
+    private lateinit var limT: TextView
+    private var lim = 70
+    private var lastCpu = 0L
+    private var lastWall = 0L
+
+    private val hw = object : Runnable {
+        override fun run() {
+            val cpuNow = Process.getElapsedCpuTime()
+            val wall = SystemClock.elapsedRealtime()
+            val cores = Runtime.getRuntime().availableProcessors()
+            if (lastWall > 0L) {
+                val c = ((cpuNow - lastCpu) * 100 / maxOf(1L, (wall - lastWall) * cores)).toInt().coerceIn(0, 100)
+                tvCpu.text = "${c}٪"
+            }
+            lastCpu = cpuNow; lastWall = wall
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val mi = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(mi)
+            tvRam.text = "${100 - (mi.availMem * 100 / mi.totalMem).toInt()}٪"
+            val bi = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val t = (bi?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0) / 10
+            tvTmp.text = "${t}°"
+            h.postDelayed(this, 1000)
+        }
+    }
 
     private fun dp(x: Int) = (x * resources.displayMetrics.density).toInt()
 
@@ -69,7 +104,7 @@ class MainActivity : Activity() {
             if (i < lines.size) {
                 i++
                 render()
-                if (i < lines.size) h.postDelayed(this, 600) else { running = false; render() }
+                if (i < lines.size) h.postDelayed(this, 60000L / lim) else { running = false; render() }
             }
         }
     }
@@ -136,7 +171,8 @@ class MainActivity : Activity() {
         bar.progress = p
         pct.text = "${p}٪"
         val base = if (mode == 0) 45 else 18
-        val rem = maxOf(1, base * (100 - p) / 100)
+        val rem = maxOf(1, (base * 100 / lim) * (100 - p) / 100)
+        limT.text = "با این حد، ساخت کل پروژه حدود ${base * 100 / lim} دقیقه طول می‌کشد."
         eta.text = if (done) "تمام شد" else "زمان تقریبی: $rem دقیقه"
         status.text = when { done -> "تمام شد"; running -> "در حال کار"; started -> "متوقف"; else -> "آماده" }
         for (k in 0..3) {
@@ -240,6 +276,34 @@ class MainActivity : Activity() {
         c2.addView(mTxt)
         root.addView(c2)
 
+        val c5 = card()
+        c5.addView(label("پردازنده‌ی گوشی", 14f, TX, true))
+        tvCpu = label("—", 20f, TX, true); tvRam = label("—", 20f, TX, true); tvTmp = label("—", 20f, TX, true)
+        fun stat(v: TextView, n: String) = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+            addView(v); addView(label(n, 12f, MUT))
+        }
+        val gr = LinearLayout(this)
+        gr.addView(stat(tvCpu, "CPU اپ"), LinearLayout.LayoutParams(0, -2, 1f))
+        gr.addView(stat(tvRam, "حافظه"), LinearLayout.LayoutParams(0, -2, 1f))
+        gr.addView(stat(tvTmp, "دما"), LinearLayout.LayoutParams(0, -2, 1f))
+        c5.addView(gr, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        val lr = LinearLayout(this)
+        lr.addView(label("حد مصرف گوشی", 13f, MUT), LinearLayout.LayoutParams(0, -2, 1f))
+        limV = label("70٪", 14f, TX, true)
+        lr.addView(limV)
+        c5.addView(lr, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        val sk = SeekBar(this).apply { min = 30; max = 100; progress = 70 }
+        sk.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) { lim = p; limV.text = "${p}٪"; render() }
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {}
+        })
+        c5.addView(sk)
+        limT = label("", 12f, MUT)
+        c5.addView(limT)
+        root.addView(c5)
+
         val c3 = card()
         val ar = LinearLayout(this)
         ar.addView(label("ایجنت‌ها", 14f, TX, true), LinearLayout.LayoutParams(0, -2, 1f))
@@ -325,5 +389,6 @@ class MainActivity : Activity() {
         rv.setOnClickListener { review() }
 
         setMode(0)
+        h.post(hw)
     }
 }
