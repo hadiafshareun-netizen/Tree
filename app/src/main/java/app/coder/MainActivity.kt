@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
 import android.util.Base64
+import android.webkit.WebView
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import android.content.Context
@@ -120,7 +121,15 @@ class MainActivity : Activity() {
     private var curFiles: Map<String, String> = emptyMap()
     private var attempt = 0
     @Volatile private var dl = false
-    private val modelUrl = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm"
+    private val modelUrls = listOf(
+        "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/resolve/main/gemma-4-E4B-it.litertlm",
+        "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm"
+    )
+    private val modelSizes = listOf(3_700_000_000L, 2_700_000_000L)
+    private val modelIds = listOf("E4B", "E2B")
+    private lateinit var modelSp: Spinner
+    @Volatile private var curAppId = ""
+    @Volatile private var simBusy = false
 
     private val hw = object : Runnable {
         override fun run() {
@@ -373,6 +382,7 @@ class MainActivity : Activity() {
         val online = mode == 1 && key.isNotBlank()
         val cap = if (online) 12000 else 3000
         val precise = preciseSw.isChecked
+        curAppId = if (dir != null) readAppId(dir).ifBlank { newAppId() } else newAppId()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         als.visibility = View.VISIBLE
         alog.text = ""
@@ -488,20 +498,42 @@ class MainActivity : Activity() {
         return sb.toString()
     }
 
+    private fun newAppId(): String {
+        val r = java.util.Random()
+        return "com.coder.p" + (1..8).map { 'a' + r.nextInt(26) }.joinToString("")
+    }
+
+    private fun readAppId(d: File): String = try {
+        JSONObject(File(d, "meta.json").readText()).optString("appid", "")
+    } catch (t: Throwable) {
+        ""
+    }
+
+    private fun nextVersionName(base0: String): String {
+        val base = base0.replace(Regex(" \\(نسخه \\d+\\)\$"), "")
+        var mx = 1
+        val ds = projRoot().listFiles()?.filter { it.isDirectory } ?: emptyList()
+        for (d in ds) {
+            val n = readMeta(d).first
+            val m = Regex("^" + Regex.escape(base) + " \\(نسخه (\\d+)\\)\$").find(n)
+            if (m != null) mx = maxOf(mx, m.groupValues[1].toInt())
+        }
+        return base + " (نسخه " + (mx + 1) + ")"
+    }
+
     private fun saveProject(ideaText: String, dir: File?) {
         val files = normalize(splitFiles(finalCode.ifBlank { realText }))
         if (files.isEmpty()) return
-        val d = dir ?: File(projRoot(), SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()))
-        File(d, "files").deleteRecursively()
-        File(d, "files").mkdirs()
+        val d = File(projRoot(), SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()))
         for ((p, b) in files) {
             val f = File(d, "files/" + p)
             f.parentFile?.mkdirs()
             f.writeText(b)
         }
-        val name = if (dir != null) readMeta(dir).first else ideaText.take(40).ifBlank { "پروژه" }
-        File(d, "meta.json").writeText(JSONObject().put("name", name).put("idea", ideaText).toString())
-        runOnUiThread { refreshProjects(if (dir != null) projDirs.indexOf(dir).coerceAtLeast(0) else 1) }
+        val name = if (dir != null) nextVersionName(readMeta(dir).first) else ideaText.take(40).ifBlank { "پروژه" }
+        if (curAppId.isBlank()) curAppId = newAppId()
+        File(d, "meta.json").writeText(JSONObject().put("name", name).put("idea", ideaText).put("appid", curAppId).toString())
+        runOnUiThread { refreshProjects(1) }
     }
 
     private fun openProject() {
@@ -511,6 +543,7 @@ class MainActivity : Activity() {
         reset()
         real = true; realStage = roles.size; started = true; running = false
         realText = text; finalCode = text
+        curAppId = readAppId(d)
         idea.setText(readMeta(d).second)
         render()
     }
@@ -525,11 +558,54 @@ class MainActivity : Activity() {
             .show()
     }
 
+    // ---------- شبیه‌ساز ----------
+    private fun showSimulator() {
+        val src = zipSource()
+        if (src.isBlank()) { toast("هنوز کدی نوشته نشده"); return }
+        val key = apiKey()
+        val online = mode == 1 && key.isNotBlank()
+        if (!online && !modelReady) { toast("برای شبیه‌ساز، مدل محلی یا کلید API لازم است"); return }
+        if (simBusy) { toast("شبیه‌ساز در حال ساخت است"); return }
+        simBusy = true
+        logLine("◆ ساخت شبیه‌ساز برنامه (ممکن است چند دقیقه طول بکشد)...")
+        Thread {
+            try {
+                val sys = "You are a UI prototyper. Output ONE complete self-contained HTML file (inline CSS and JS, no external resources, portrait phone layout about 360px wide) that simulates how the Android app defined by this Java code looks and behaves. Reproduce the screens, texts, buttons and their logic. Output only the HTML."
+                val prompt = "Java code:\n" + src.take(if (online) 12000 else 3000)
+                val noop: (String) -> Unit = { }
+                val out = if (online) CloudLlm.askStream(key, sys, prompt, noop) else llm.askStream(sys, prompt, noop)
+                val html = out.trim().replace(Regex("^```[a-zA-Z]*\\s*"), "").replace(Regex("```\\s*\$"), "")
+                logLine("✓ شبیه‌ساز آماده شد.")
+                runOnUiThread { openSim(html) }
+            } catch (t: Throwable) {
+                logLine("خطا در شبیه‌ساز: " + t.message)
+            } finally {
+                simBusy = false
+            }
+        }.start()
+    }
+
+    private fun openSim(html: String) {
+        val wv = WebView(this)
+        wv.settings.javaScriptEnabled = true
+        wv.settings.blockNetworkLoads = true
+        wv.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        val dlg = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val close = btn("بستن شبیه‌ساز")
+        box.addView(close, LinearLayout.LayoutParams(-1, -2))
+        box.addView(wv, LinearLayout.LayoutParams(-1, 0, 1f))
+        close.setOnClickListener { dlg.dismiss() }
+        dlg.setContentView(box)
+        dlg.show()
+    }
+
     // ---------- ساخت APK با Termux ----------
-    private fun manifestXml() = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n" +
-        "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"com.example.generated\">\n" +
+    private fun manifestXml(appId: String) = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n" +
+        "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"" + appId + "\">\n" +
         "    <application android:label=\"برنامه ساخته‌شده\" android:theme=\"@android:style/Theme.Material.Light.NoActionBar\">\n" +
-        "        <activity android:name=\".MainActivity\" android:exported=\"true\">\n" +
+        "        <activity android:name=\"com.example.generated.MainActivity\" android:exported=\"true\">\n" +
         "            <intent-filter>\n" +
         "                <action android:name=\"android.intent.action.MAIN\" />\n" +
         "                <category android:name=\"android.intent.category.LAUNCHER\" />\n" +
@@ -549,7 +625,8 @@ class MainActivity : Activity() {
         "mkdir -p classes",
         "ecj -source 1.8 -target 1.8 -nowarn -cp \"\$AJ\" -d classes \$(find proj/src -name '*.java')",
         "if command -v d8 >/dev/null 2>&1; then d8 --lib \"\$AJ\" --min-api 26 --output . \$(find classes -name '*.class'); else dx --dex --output=classes.dex classes; fi",
-        "aapt2 link -o base.apk -I \"\$AJ\" --manifest proj/AndroidManifest.xml --min-sdk-version 26 --target-sdk-version 29",
+        "VC=\"\$(( \$(date +%s) / 60 ))\"",
+        "aapt2 link -o base.apk -I \"\$AJ\" --manifest proj/AndroidManifest.xml --min-sdk-version 26 --target-sdk-version 29 --version-code \"\$VC\" --version-name \"1.\$VC\"",
         "zip -q -j base.apk classes.dex",
         "KS=\"\$HOME/.coder-ks.jks\"",
         "[ -f \"\$KS\" ] || keytool -genkeypair -keystore \"\$KS\" -storepass android -keypass android -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=Coder' >/dev/null 2>&1",
@@ -591,7 +668,7 @@ class MainActivity : Activity() {
         val bo = ByteArrayOutputStream()
         ZipOutputStream(bo).use { z ->
             z.putNextEntry(ZipEntry("AndroidManifest.xml"))
-            z.write(manifestXml().toByteArray())
+            z.write(manifestXml(curAppId).toByteArray())
             z.closeEntry()
             for ((p, b) in files) {
                 z.putNextEntry(ZipEntry(p))
@@ -618,6 +695,7 @@ class MainActivity : Activity() {
             return
         }
         curFiles = files
+        if (curAppId.isBlank()) curAppId = newAppId()
         attempt = 1
         building = true
         sendBuild()
@@ -669,37 +747,40 @@ class MainActivity : Activity() {
 
     private fun toggleDownload() {
         if (dl) { dl = false; return }
-        if (modelReady) { toast("مدل از قبل آماده است"); return }
-        val part = File(filesDir, "model.litertlm.part")
-        val need = 2_800_000_000L - (if (part.exists()) part.length() else 0L)
-        if (filesDir.usableSpace < need) { toast("فضای خالی کافی نیست؛ حدود ۳ گیگ لازم است"); return }
+        val sel = modelSp.selectedItemPosition
+        val id = modelIds[sel]
+        val installed = getSharedPreferences("cfg", MODE_PRIVATE).getString("model_id", "") ?: ""
+        if (modelReady && installed == id) { toast("این مدل از قبل آماده است"); return }
+        val part = File(filesDir, "model-" + id + ".part")
+        val need = modelSizes[sel] + 300_000_000L - (if (part.exists()) part.length() else 0L)
+        if (filesDir.usableSpace < need) { toast("فضای خالی کافی نیست؛ حدود " + (need shr 30) + " گیگ لازم است"); return }
         dl = true
         dlBtn.text = "توقف دانلود"
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         Thread {
             try {
-                download(part)
+                download(part, modelUrls[sel], id)
             } catch (t: Throwable) {
                 runOnUiThread { mdlT.text = "دانلود قطع شد: " + t.message + " (دوباره بزن تا ادامه پیدا کند)" }
             } finally {
                 dl = false
                 runOnUiThread {
-                    dlBtn.text = "دانلود خودکار مدل (حدود ۲.۶ گیگ)"
+                    dlBtn.text = "دانلود مدل انتخاب‌شده"
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 }
             }
         }.start()
     }
 
-    private fun download(part: File) {
+    private fun download(part: File, url: String, id: String) {
         var have = if (part.exists()) part.length() else 0L
-        val c = URL(modelUrl).openConnection() as HttpURLConnection
+        val c = URL(url).openConnection() as HttpURLConnection
         c.connectTimeout = 20000
         c.readTimeout = 30000
         if (have > 0L) c.setRequestProperty("Range", "bytes=$have-")
         c.connect()
         val code = c.responseCode
-        if (code == 416) { finishDownload(part); return }
+        if (code == 416) { finishDownload(part, id); return }
         if (code != 200 && code != 206) throw RuntimeException("پاسخ سرور: $code")
         if (code == 200) have = 0L
         val total = have + c.contentLengthLong
@@ -728,12 +809,15 @@ class MainActivity : Activity() {
             return
         }
         if (total > 0 && part.length() < total) throw RuntimeException("فایل ناقص است")
-        finishDownload(part)
+        finishDownload(part, id)
     }
 
-    private fun finishDownload(part: File) {
+    private fun finishDownload(part: File, id: String) {
+        llm.close()
+        modelReady = false
         llm.modelFile.delete()
         part.renameTo(llm.modelFile)
+        getSharedPreferences("cfg", MODE_PRIVATE).edit().putString("model_id", id).apply()
         loadModel()
     }
 
@@ -891,7 +975,12 @@ class MainActivity : Activity() {
         cm.addView(label("مدل هوش مصنوعی محلی", 14f, TX, true))
         mdlT = label("مدلی انتخاب نشده؛ حالت نمایشی فعال است.", 12f, MUT)
         cm.addView(mdlT)
-        dlBtn = btn("دانلود خودکار مدل (حدود ۲.۶ گیگ)", true)
+        modelSp = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item,
+                listOf("Gemma 4 E4B ـ پیشرفته‌تر (حدود ۳.۷ گیگ)", "Gemma 4 E2B ـ سبک‌تر (حدود ۲.۶ گیگ)"))
+        }
+        cm.addView(modelSp)
+        dlBtn = btn("دانلود مدل انتخاب‌شده", true)
         cm.addView(row(dlBtn))
         val pick = btn("انتخاب فایل مدل از حافظه (.litertlm)")
         cm.addView(row(pick))
@@ -983,6 +1072,9 @@ class MainActivity : Activity() {
         val apkB = btn("ساخت APK", true)
         doneCard.addView(row(zip, rv))
         doneCard.addView(row(apkB))
+        val simB = btn("شبیه‌ساز برنامه")
+        doneCard.addView(row(simB))
+        simB.setOnClickListener { showSimulator() }
         apkB.setOnClickListener { buildApk() }
         root.addView(doneCard)
 
@@ -1052,7 +1144,7 @@ class MainActivity : Activity() {
             }
         }, IntentFilter(TermuxBuilder.ACTION_RESULT), Context.RECEIVER_NOT_EXPORTED)
         if (llm.hasModel()) loadModel()
-        else if (File(filesDir, "model.litertlm.part").exists())
+        else if (filesDir.listFiles()?.any { it.name.endsWith(".part") } == true)
             mdlT.text = "یک دانلود نیمه‌کاره هست؛ دکمه‌ی دانلود را بزن تا ادامه پیدا کند."
     }
 }
